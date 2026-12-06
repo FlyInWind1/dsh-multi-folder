@@ -6,10 +6,13 @@
  */
 import { apply } from '../lib/index.js';
 import { join } from 'node:path';
-import { mkdirSync, mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 
-// Isolate config + create real dirs (physicalDir() calls realpathSync.native).
+// Isolate config + create real dirs (the plugin registers realpathSync.native
+// spellings, so assertions compare against the physical path — on a short-name
+// host such as CI's C:\Users\RUNNER~1\..., the two differ).
+const phys = (p) => realpathSync.native(p);
 const TMP = mkdtempSync(join(os.tmpdir(), 'mf-dual-'));
 process.env.DSH_HOME = TMP;
 const WS = join(TMP, 'primary');
@@ -179,7 +182,7 @@ await withPlatform('linux', async () => {
   const created = listeners.get('agent/created')[0];
   await created({ agent });
   assert(grantCalls.length === 1, 'native: one grant on agent/created');
-  assert(grantCalls[0].sid === 's1' && grantCalls[0].dir === SEC, 'native: grant uses physical dir');
+  assert(grantCalls[0].sid === 's1' && grantCalls[0].dir === phys(SEC), 'native: grant uses physical dir');
 
   const execWrite = listeners.get('tools/execute')[0];
   await execWrite({ name: 'read', arguments: {}, agent, signal: undefined }, nextPassthrough);
@@ -187,7 +190,7 @@ await withPlatform('linux', async () => {
 
   await commandHandler({ commandId: 'c2', agent, rawInput: 'add "' + SEC2 + '"', signal: undefined });
   await execWrite({ name: 'read', arguments: {}, agent, signal: undefined }, nextPassthrough);
-  assert(releaseCalls.length === 1 && releaseCalls[0].dir === SEC, 'native: old grant released on change');
+  assert(releaseCalls.length === 1 && releaseCalls[0].dir === phys(SEC), 'native: old grant released on change');
   assert(grantCalls.length === 3, 'native: two grants after change');
 
   const guard = await execWrite(
@@ -311,7 +314,7 @@ await withPlatform('win32', async () => {
   const created = listeners.get('agent/created')[0];
   await created({ agent });
   assert(grantCalls.length === 1, 'win32+provider: one grant on agent/created');
-  assert(grantCalls[0].sid === 's1' && grantCalls[0].dir === SEC, 'win32+provider: grant uses the secondary dir');
+  assert(grantCalls[0].sid === 's1' && grantCalls[0].dir === phys(SEC), 'win32+provider: grant uses the secondary dir');
 
   const execWrite = listeners.get('tools/execute')[0];
   const writeOut = await execWrite(
