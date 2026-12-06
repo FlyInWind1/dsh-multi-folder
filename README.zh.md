@@ -24,6 +24,8 @@
 
 - Node.js >= 20
 - 由 `@deepseek-ai/dsh-base` + `@deepseek-ai/dsh-web-app` 组成的 DSH profile
+- 原生模式额外要求宿主的 sandbox 层提供 `ctx.sandboxPolicy.registerWritableRoot`（DSH ≥ 0.2.3）；
+  没有时插件自动使用回退模式
 
 ## 安装
 
@@ -84,18 +86,29 @@ Agent 无需任何额外操作：`read` / `glob` / `grep` 随处可用；`write`
 
 ## 权限模型
 
-每条受沙箱约束的命令只拥有**唯一一个可写根**——即本次调用被换根到的那个目录（Windows ACL runner 为每个进程树只授予一个工作区写 SID）。由此：
+适用哪套规则取决于运行 profile 里的 sandbox provider。本插件只读它**一个可选能力**——
+`ctx.sandbox.supportsExtraRoots === true`——自身不需要任何配置：
 
-- cwd 停留在**主工作区**的命令**不能在副目录创建文件**。`git -C <副目录> commit`、脚本内 `cd <副目录>`、`git clone <url> <副目录>`、按绝对路径写文件等都会以操作系统级 `Permission denied` 失败（例如 `fatal: Unable to create '.../.git/index.lock': Permission denied`）。
-- 对称地，被换根到副目录的命令在同一次调用中也**不能写主工作区**（或另一个副目录）。
-- **创建文件的命令必须把 `workdir` 设为它要写入的目录，且必须使用该目录的绝对路径**——相对 `workdir` 只会相对主工作区解析；在命令内部切换进程目录（`Set-Location` / `cd`）也不会扩大可写根（写入会以操作系统级拒绝失败，Windows 错误码 5）。对 git 而言，请进入仓库目录执行（`workdir` 指向该仓库），而不是从主工作区用 `git -C`。该规则同样适用于 `run_in_background: true` 的后台任务。
-- 读操作不受限制，无需 `workdir`。
-
-当 shell 命令以这类拒绝失败且命令引用了已配置的副目录时，插件会在工具结果后附带一条简短的诊断提示，说明 workdir 的修正方式。**后台任务**的拒绝发生在工具调用返回之后，只出现在该任务的 `job_output` 输出里，那时不会再附带提示——请读取任务输出，并用绝对 `workdir` 重跑。
+- **原生模式**——宿主不是 Windows，或 profile 的 `ctx.sandbox` provider 声明了
+  `supportsExtraRoots`（例如 `dsh-sandbox-mxc`：它把整份 `writableRoots(policy)` 交给容器的
+  `filesystem.readwritePaths`）。副目录经 `ctx.sandboxPolicy.registerWritableRoot` 注册为会话级
+  额外可写根，于是**文件工具与受约束命令看到同一套可写根**：`write` / `edit` / `pwsh` / `bash`
+  直接作用于副目录，无需折腾 `workdir`，且**一条命令可同时写多个根**。需要 DSH ≥ 0.2.3
+  （该模式依赖的 `registerWritableRoot` API）；provider 从
+  `SandboxExecutionPolicy.additionalWritableRoots` 读取这份根集。
+- **回退模式**——其余情况，典型是 DSH 自带的 Windows ACL runner（每个进程树只授予一个工作区写
+  SID）。每条受沙箱约束的命令只拥有**唯一一个可写根**——即本次调用被换根到的那个目录。由此：
+  - cwd 停留在**主工作区**的命令**不能在副目录创建文件**。`git -C <副目录> commit`、脚本内 `cd <副目录>`、`git clone <url> <副目录>`、按绝对路径写文件等都会以操作系统级 `Permission denied` 失败（例如 `fatal: Unable to create '.../.git/index.lock': Permission denied`）。
+  - 对称地，被换根到副目录的命令在同一次调用中也**不能写主工作区**（或另一个副目录）。
+  - **创建文件的命令必须把 `workdir` 设为它要写入的目录，且必须使用该目录的绝对路径**——相对 `workdir` 只会相对主工作区解析；在命令内部切换进程目录（`Set-Location` / `cd`）也不会扩大可写根（写入会以操作系统级拒绝失败，Windows 错误码 5）。对 git 而言，请进入仓库目录执行（`workdir` 指向该仓库），而不是从主工作区用 `git -C`。该规则同样适用于 `run_in_background: true` 的后台任务。
+  - 读操作不受限制，无需 `workdir`。
+  - **两种模式的工具覆盖不同。** 回退模式只拦截 `write`、`edit`、`pwsh`、`bash`；其它文件工具（例如 `apply_patch`）不被拦截，仍按主工作区栅栏判定，因此在回退模式下写副目录请用 `write`/`edit`。原生模式没有这个缺口——所有文件操作与受约束命令看到同一套可写根（已实测：`apply_patch` 的增 / 改 / 删都能直接作用于副目录）。
+  - 当 shell 命令以这类拒绝失败且命令引用了已配置的副目录时，插件会在工具结果后附带一条简短的诊断提示，说明 workdir 的修正方式。**后台任务**的拒绝发生在工具调用返回之后，只出现在该任务的 `job_output` 输出里，那时不会再附带提示——请读取任务输出，并用绝对 `workdir` 重跑。该提示**只在回退模式**出现：原生模式没有单根边界可描述。
 
 ## 工作原理
 
-- **拦截**——监听 `tools/execute` 环绕分派瀑布，对解析路径（或 `workdir`）落在副目录内的 `write` / `edit` / `pwsh` / `bash` 调用短路，并以**换根后的会话站立策略**（`{ ...standingPolicy, workspaceRoot: secondaryDir }`）执行。模式本身不变，因此各种沙箱模式与主工作区的语义天然一致。匹配前先经 `fs.resolve` + `processPath` 规范化，`..`、符号链接与大小写差异均正确处理。
+- **会话级额外根（原生模式）**——`agent/created`（以及每次工具调用前，因为注册是 runtime-only）把配置的副目录注册进 `ctx.sandboxPolicy.registerWritableRoot`，会话策略于是把它们作为 `additionalWritableRoots` 带给每个执行侧；配置变更与 `agent/disposed` 时释放注册。每次注册前都会重新校验目录（存在、是目录、拼写即物理路径）：执行侧每次都会校验**整份**额外根集合，一个失效项会连累**所有**文件工具与命令，所以缺失的目录会被跳过，等它重新出现后再自动补回。插件此后只守自己的配置文件，调用交给默认管线。
+- **拦截（回退模式）**——监听 `tools/execute` 环绕分派瀑布，对解析路径（或 `workdir`）落在副目录内的 `write` / `edit` / `pwsh` / `bash` 调用短路，并以**换根后的会话站立策略**（`{ ...standingPolicy, workspaceRoot: secondaryDir }`）执行。模式本身不变，因此各种沙箱模式与主工作区的语义天然一致。匹配前先经 `fs.resolve` + `processPath` 规范化，`..`、符号链接与大小写差异均正确处理。
 - **提示词注入**——一个有序 `systemPrompt` 段落，text provider 每次组装按会话求值，仅为配置了副目录的会话渲染。
 - **通知**——命令处理器仅在目录集合实际变化时置位 pending notice；`agent/pre-step`（前置注入进入批次）与 `tools/post-execute`（附加为 `additionalContexts`）两个通道中先触发者消费——均使用框架原生的插件来源 `notice` 上下文。
 - **配置与安全边界**——per-workspace 配置存储于 Agent 沙箱之外的宿主自有目录（`<DSH_HOME>/storages/multi-folder/<workspace-key>.json`）。对配置文件的任何直接 `write`/`edit` 都会收到显式拒绝——**Agent 永远无法自我授予目录，配置权仅属于用户**。详见 [SECURITY.md](SECURITY.md)。

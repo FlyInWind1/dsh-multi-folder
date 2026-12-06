@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.3.5] — 2026-12-06
+
+### Added
+
+- Native mode on Windows when the profile's sandbox provider advertises
+  `supportsExtraRoots` (for example `dsh-sandbox-mxc`, which hands the whole
+  `writableRoots(policy)` set to its container). Secondary directories then become
+  session-level extra writable roots for file tools **and** sandboxed commands, so one
+  command can write several roots without a `workdir`. Providers that do not advertise it —
+  notably the shipped Windows ACL runner — keep the re-root fallback unchanged.
+
+### Changed
+
+- The mode decision is read lazily from the provider instance
+  (`ctx.sandbox.supportsExtraRoots === true`) instead of snapshotting `process.platform` at
+  load, so a provider mounted or replaced later is honored.
+- The native-mode prompt no longer carries the "Windows extra grants apply to file tools only"
+  caveat, and the single-root workdir diagnostic is now fallback-only.
+
+### Fixed
+
+- A configured secondary directory that no longer exists is no longer registered as an extra
+  writable root. The sandbox resolves every extra root on each use and throws
+  `SandboxInvalidRootError`, so one stale entry used to fail **every** file tool and every confined
+  command; the directory is re-validated on each sync (and re-registered once it exists again).
+
 ## [0.3.4] — 2026-10-23
 
 ### Fixed
