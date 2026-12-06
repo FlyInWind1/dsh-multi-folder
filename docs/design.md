@@ -58,6 +58,12 @@ described below unchanged, so the Windows behavior from before this mode existed
 A listener on the `tools/execute` around-dispatch waterfall handles `write`, `edit`,
 `pwsh`, and `bash`:
 
+`apply_patch` and every other fs tool are deliberately **not** intercepted: in fallback mode they
+stay fenced to the primary workspace, so secondary-directory mutations must go through `write`/`edit`
+(or a shell call with an absolute `workdir`). Native mode closes that gap because the fence itself
+honors `additionalWritableRoots` (verified live: `apply_patch` add/update/delete into a secondary
+directory).
+
 1. Resolve the session's standing policy via
    `sandboxPolicy.resolve({ session: exec.agent.session })`.
 2. Canonicalize the target path (`write`/`edit`: `fs.resolve(file_path, { cwd: primary })`

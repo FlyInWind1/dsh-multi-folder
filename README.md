@@ -119,6 +119,11 @@ configuration of its own:
     `git -C` from the primary workspace. The rule applies to `run_in_background: true` runs exactly
     as to foreground ones.
   - Reads are unrestricted and need no `workdir`.
+  - **Tool coverage differs between modes.** The re-root interception handles `write`, `edit`,
+    `pwsh`, and `bash` only; other file tools (for example `apply_patch`) are not intercepted and
+    stay fenced to the primary workspace, so use `write`/`edit` for secondary directories in this
+    mode. Native mode has no such gap — every file operation and every sandboxed command sees the
+    same root set (verified: `apply_patch` add/update/delete into a secondary directory).
   - When a shell run ends in such a denial and references a configured secondary directory, the
     plugin attaches a short diagnostic hint to the tool result explaining the workdir fix. A
     **background** run's denial surfaces later instead — in that job's `job_output` stream, after the
