@@ -24,6 +24,9 @@ A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) plugin bun
 
 - Node.js >= 20
 - A DSH profile composed from `@deepseek-ai/dsh-base` + `@deepseek-ai/dsh-web-app`
+- Native mode additionally needs a host whose sandbox layer exposes
+  `ctx.sandboxPolicy.registerWritableRoot` (DSH ≥ 0.2.3); without it the plugin uses the re-root
+  fallback automatically
 
 ## Install
 
@@ -43,6 +46,9 @@ Choose the plugin version that matches your DeepSeek Harness release:
 | --- | --- |
 | 0.1.1 or earlier | `dsh-multi-folder@0.1.7` |
 | 0.1.2-alpha or later | the latest `dsh-multi-folder` |
+
+Native mode is chosen at runtime and needs `registerWritableRoot` in the host sandbox layer; on
+older hosts the plugin silently stays on the re-root fallback, so the table needs no extra row.
 
 ## Usage
 
@@ -84,18 +90,59 @@ This is a **companion group, not a change to the shipped menu**: DSH's own `@` p
 
 ## Permission model
 
-Each confined command runs under **exactly ONE writable root** — the workspace root the call is re-rooted to (the Windows ACL runner grants a single workspace write SID per process tree). Consequences:
+Which rules apply depends on the sandbox provider in the running profile. The plugin reads **one
+optional capability** from it — `ctx.sandbox.supportsExtraRoots === true` — and needs no
+configuration of its own:
 
-- A command whose cwd stays the **primary workspace cannot create files inside a secondary directory**. `git -C <secondary> commit`, `cd <secondary>` inside a script, `git clone <url> <secondary>`, or absolute-path writes all fail with an OS-level `Permission denied` (e.g. `fatal: Unable to create '.../.git/index.lock': Permission denied`).
-- Symmetrically, a command re-rooted to a secondary directory cannot write to the **primary workspace** (or another secondary directory) in the same invocation.
-- **Rule for file-creating commands: set `workdir` to the directory the command writes into**, and pass it as an **absolute** path — a relative `workdir` is resolved against the primary workspace, and changing the process directory inside the command (`Set-Location` / `cd`) does not widen the writable root (the write then fails with an OS-level denial, Windows error 5). For git, run the command from inside the repository (pass `workdir` pointing at it) instead of using `git -C` from the primary workspace. The rule applies to `run_in_background: true` runs exactly as to foreground ones.
-- Reads are unrestricted and need no `workdir`.
-
-When a shell run ends in such a denial and references a configured secondary directory, the plugin attaches a short diagnostic hint to the tool result explaining the workdir fix. A **background** run's denial surfaces later instead — in that job's `job_output` stream, after the tool call has already returned — so read the job output and re-run it with an absolute `workdir`.
+- **Native mode** — the host is not Windows, or the profile's `ctx.sandbox` provider advertises
+  `supportsExtraRoots` (for example `dsh-sandbox-mxc`, which hands the whole `writableRoots(policy)`
+  set to the container's `filesystem.readwritePaths`). Secondary directories are registered as
+  session-level extra writable roots through `ctx.sandboxPolicy.registerWritableRoot`, so **file
+  tools and sandboxed commands are confined to the same root set**: `write` / `edit` / `pwsh` /
+  `bash` all work on a secondary directory directly — no `workdir` juggling — and **one command may
+  write into several roots at once**. Requires DSH ≥ 0.2.3 (the `registerWritableRoot` API this mode
+  is built on). The provider reads the root set from `SandboxExecutionPolicy.additionalWritableRoots`.
+- **Fallback mode** — anything else, notably the shipped Windows ACL runner, which grants one
+  workspace write SID per process tree. Each confined command runs under **exactly ONE writable
+  root** — the workspace root the call is re-rooted to. Consequences:
+  - A command whose cwd stays the **primary workspace cannot create files inside a secondary
+    directory**. `git -C <secondary> commit`, `cd <secondary>` inside a script, `git clone <url>
+    <secondary>`, or absolute-path writes all fail with an OS-level `Permission denied` (e.g.
+    `fatal: Unable to create '.../.git/index.lock': Permission denied`).
+  - Symmetrically, a command re-rooted to a secondary directory cannot write to the **primary
+    workspace** (or another secondary directory) in the same invocation.
+  - **Rule for file-creating commands: set `workdir` to the directory the command writes into**, and
+    pass it as an **absolute** path — a relative `workdir` is resolved against the primary
+    workspace, and changing the process directory inside the command (`Set-Location` / `cd`) does
+    not widen the writable root (the write then fails with an OS-level denial, Windows error 5). For
+    git, run the command from inside the repository (pass `workdir` pointing at it) instead of using
+    `git -C` from the primary workspace. The rule applies to `run_in_background: true` runs exactly
+    as to foreground ones.
+  - Reads are unrestricted and need no `workdir`.
+  - When a shell run ends in such a denial and references a configured secondary directory, the
+    plugin attaches a short diagnostic hint to the tool result explaining the workdir fix. A
+    **background** run's denial surfaces later instead — in that job's `job_output` stream, after the
+    tool call has already returned — so read the job output and re-run it with an absolute
+    `workdir`. The hint is fallback-only: native mode has no single-root boundary to describe.
 
 ## How it works
 
-- **Interception** — a listener on the `tools/execute` around-dispatch waterfall short-circuits `write` / `edit` / `pwsh` / `bash` calls whose resolved path (or `workdir`) lands inside a configured secondary directory, and executes them with the session's standing sandbox policy **re-rooted to that directory** (`{ ...standingPolicy, workspaceRoot: secondaryDir }`). The mode itself is untouched, which is what gives every sandbox mode its identical primary-workspace semantics for free. Paths are canonicalized through `fs.resolve` + `processPath` before matching, so `..`, symlinks, and case differences behave correctly.
+- **Session grants (native mode)** — on `agent/created` (and again before every tool call, because
+  the grants are runtime-only) the configured directories are registered with
+  `ctx.sandboxPolicy.registerWritableRoot`, so the session policy carries them as
+  `additionalWritableRoots` to every enforcing consumer; grants are released on config change and on
+  `agent/disposed`. Every registration is re-validated first (exists, is a directory, spelled as its
+  physical path): an enforcing consumer checks the whole extra-root set on each use, so a single
+  stale entry would break **all** file tools and commands, not just that directory — a missing
+  directory is skipped and comes back automatically once it exists again. The plugin then only
+  guards its own config file and hands the call to the default pipeline.
+- **Interception (fallback mode)** — a listener on the `tools/execute` around-dispatch waterfall
+  short-circuits `write` / `edit` / `pwsh` / `bash` calls whose resolved path (or `workdir`) lands
+  inside a configured secondary directory, and executes them with the session's standing sandbox
+  policy **re-rooted to that directory** (`{ ...standingPolicy, workspaceRoot: secondaryDir }`). The
+  mode itself is untouched, which is what gives every sandbox mode its identical primary-workspace
+  semantics for free. Paths are canonicalized through `fs.resolve` + `processPath` before matching,
+  so `..`, symlinks, and case differences behave correctly.
 - **Prompt injection** — one ordered `systemPrompt` section with a text provider evaluated per assembly, rendering only for sessions whose workspace has configured directories.
 - **Notifications** — a pending notice armed by the command handler (only on actual change) is consumed at the next boundary by either the `agent/pre-step` waterfall (prepend into the entering message batch) or the `tools/post-execute` waterfall (attach as `additionalContexts`), whichever fires first — the framework's native plugin-sourced `notice` context.
 - **Configuration & security boundary** — per-workspace config lives in a host-owned store outside every agent sandbox root (`<DSH_HOME>/storages/multi-folder/<workspace-key>.json`). Direct `write`/`edit` attempts against the config file are rejected with an explicit message — **the agent can never self-grant directories; configuration is user-managed by design**. See [SECURITY.md](SECURITY.md).

@@ -20,7 +20,40 @@ agent informed. No new tools are added.
 The package declares both faces: `dsh.bundle.patch` (the host row inserted by
 `cordis.patch.yml`) and `dsh.client` (the web bundle at `exports["./client"]`).
 
-## Host: interception
+## Host: session grants (native mode)
+
+The plugin has two confinement shapes. Native mode is chosen when the host offers
+`ctx.sandboxPolicy.registerWritableRoot` **and** the active `ctx.sandbox` provider either runs on a
+non-Windows host or advertises the optional property `supportsExtraRoots === true`. Contract: a
+provider sets it when it enforces `SandboxExecutionPolicy.additionalWritableRoots` for confined
+**processes**, not just harness file tools — `dsh-sandbox-mxc` does (it hands the whole
+`writableRoots(policy)` set to the container's `filesystem.readwritePaths`); the shipped Windows ACL
+runner does not (one workspace write SID per process tree). The predicate is evaluated lazily on
+every use: the provider is a plain Cordis service and may be mounted or replaced after this plugin's
+`apply()`.
+
+In native mode:
+
+1. `agent/created` (startup, resume, clear, compact) and every `tools/execute` call re-sync the
+   Session's grants: configured directories were canonicalized when stored, then re-validated
+   (`statSync` is a directory, `realpathSync.native` equals the spelling) and registered one by one
+   with `registerWritableRoot(session, dir)`; an unusable directory is skipped and re-checked on the
+   next sync. Validation is not cosmetic: `SandboxInvalidRootError` is thrown by *every* consumer's
+   policy resolution, so one stale entry would fail all file tools and all confined commands. Grants
+   are runtime-only, which is why the sync repeats, and the whole set is released before
+   re-registering a changed set and on `agent/disposed`.
+2. The tool pipeline is **not** intercepted: `write`/`edit`/`pwsh`/`bash` fall through to the default
+   pipeline, which resolves the policy (now carrying `additionalWritableRoots`) for every call. The
+   plugin keeps only the config guard (its own file stays user-managed) plus the `/multi-folder`
+   command, notices, `@` discovery, and the remote API.
+3. The prompt section and the workdir-fix diagnostic switch shape: the prompt states that file tools
+   and sandboxed commands share the root set and that no `workdir` is needed; the diagnostic returns
+   early because its advice describes the single-root fallback, which does not exist here.
+
+Providers without the capability — and hosts without `registerWritableRoot` — keep the fallback
+described below unchanged, so the Windows behavior from before this mode existed is preserved.
+
+## Host: interception (fallback mode)
 
 A listener on the `tools/execute` around-dispatch waterfall handles `write`, `edit`,
 `pwsh`, and `bash`:
@@ -418,24 +451,32 @@ window.__ModuleLoader__.load({
 
 ## Known limitations
 
-- Each confined command runs under exactly ONE writable root: the Windows ACL
-  runner grants a single workspace write SID per process tree (`--write-sid`
-  must match `--workspace`), and re-rooting replaces the root. A command whose
-  cwd stays the primary workspace therefore cannot create files inside a
-  secondary directory — `git -C <secondary> commit`, `cd <secondary>` inside a
-  script, `git clone <url> <secondary>`, and absolute-path writes fail with an
-  OS-level `Permission denied` (`fatal: Unable to create '.../.git/index.lock':
-  Permission denied`) that carries no sandbox marker. Symmetrically, a command
-  re-rooted to a secondary directory cannot write the primary workspace in the
-  same invocation. The injected prompt states the workdir rule, and a
-  `tools/post-execute` heuristic attaches a workdir-fix hint when a failed
-  `pwsh`/`bash` run both mentions a configured secondary directory and ends in
-  a denial (`permission denied` / `access … denied` / `is denied` / `eacces`;
-  the plugin's own `[sandbox: …]` marker lines are excluded from the scan).
-  Lifting this to real multi-root confinement needs an upstream change
-  (`SandboxExecutionPolicy` carrying extra write roots and the ACL runner
-  accepting several workspace write SIDs).
-- A **relative** `workdir` never re-roots a run: the shipped shell tools resolve
+- **Which confinement shape applies is decided by the sandbox provider, not by this plugin.** The
+  plugin reads one optional provider property — `ctx.sandbox.supportsExtraRoots === true` — lazily
+  (the provider may be mounted or replaced after `apply()`), and every decision below keys off it.
+  - *Native mode* (non-Windows host, or a provider that advertises the property, e.g.
+    `dsh-sandbox-mxc`): the configured directories are registered per Session with
+    `ctx.sandboxPolicy.registerWritableRoot`, so `SandboxExecutionPolicy.additionalWritableRoots`
+    carries them into the filesystem fence **and** the process backend. There is no single-root rule,
+    no `workdir` requirement, and no workdir-fix hint; one command may write several roots.
+    Requires DSH ≥ 0.2.3.
+  - *Fallback mode* (everything else — notably the shipped Windows ACL runner, which grants a single
+    workspace write SID per process tree): each confined command runs under exactly ONE writable root
+    and is re-rooted by the `tools/execute` interception. A command whose cwd stays the primary
+    workspace cannot create files inside a secondary directory — `git -C <secondary> commit`,
+    `cd <secondary>` inside a script, `git clone <url> <secondary>`, and absolute-path writes fail
+    with an OS-level `Permission denied` (`fatal: Unable to create '.../.git/index.lock': Permission
+    denied`) that carries no sandbox marker. Symmetrically, a command re-rooted to a secondary
+    directory cannot write the primary workspace in the same invocation. The injected prompt states
+    the workdir rule, and a `tools/post-execute` heuristic attaches a workdir-fix hint when a failed
+    `pwsh`/`bash` run both mentions a configured secondary directory and ends in a denial
+    (`permission denied` / `access … denied` / `is denied` / `eacces`; the plugin's own
+    `[sandbox: …]` marker lines are excluded from the scan).
+  - The remaining way to lift the fallback rule is upstream: the Windows ACL runner would have to
+    accept several workspace write SIDs. The policy side is already there — `SandboxExecutionPolicy`
+    carries `additionalWritableRoots`; the ACL runner ignores them, while a provider like
+    `dsh-sandbox-mxc` passes the whole `writableRoots(policy)` set to its container.
+- A **relative** `workdir` never re-roots a run (fallback mode): the shipped shell tools resolve
   it against the session workspace (the primary root), so only an ABSOLUTE path
   into a secondary directory is intercepted. Likewise, changing the process
   directory inside the command (`Set-Location` / `cd`) moves the process cwd but
